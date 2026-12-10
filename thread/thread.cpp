@@ -1332,7 +1332,6 @@ R"(
         return -1;
     }
 
-    template<bool UpdateTime = true>
     inline __attribute__((always_inline))
     int resume_threads_inlined(vcpu_t* vcpu, const RunQ& runq)
     {
@@ -1353,7 +1352,7 @@ R"(
             if (!count) return 0;
             else goto insert_list;
         }
-        if (UpdateTime) if_update_now();
+        if_update_now();
         do {
             auto th = sleepq.front();
             if (th->ts_wakeup > now) break;
@@ -2170,32 +2169,33 @@ insert_list:
     }
     static void* idler(void*) {
         RunQ rq;
-        if_update_now();
         auto last_idle = now;
-        uint32_t interval = 1, remaining = 0;
-        constexpr uint32_t max_interval = 1024;
+        constexpr uint32_t initial_window = 512, round_budget = 2048;
+        uint32_t window = initial_window, remaining = 0;
         auto vcpu = rq.current->get_vcpu();
+        auto harvested = [&](ssize_t n) {
+            if (n > 0) {
+                // Normalize the probe window by runnable work. This estimate
+                // includes standby threads, and uses no elapsed-time samples.
+                auto total = vcpu->nthreads.load(std::memory_order_relaxed);
+                auto sleeping = vcpu->sleepq.q.size();
+                uint32_t runnable = total > sleeping ? total - sleeping : 1;
+                uint32_t limit = std::max(uint32_t(1), round_budget / runnable);
+                window = remaining ? min(window * 2, limit) : min(initial_window, limit);
+                remaining = window;
+            } else if (n == 0) {
+                if (remaining) --remaining;
+            } else remaining = 0;
+        };
         while (vcpu->state != states::DONE) {
-            while (unlikely(resume_threads_inlined<false>(vcpu, rq) > 0) ||
+            while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
                    likely(try_work_stealing(vcpu))) {
-                rq.current->error_number = 0;
-                auto sw = AtomicRunQ(rq).goto_next();
-                switch_context(sw.from, sw.to);
+                thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                // Reuse the ordinary coarse clock for sleepq and the fallback.
-                // Rounds express backoff, not a fixed wall-clock interval.
-                if_update_now();
-                if (remaining && sat_sub(now, last_idle) < 1000ULL) {
-                    --remaining;
-                    continue;
-                }
-                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
-                if (n > 0) interval = 1;
-                else if (n == 0) interval = min(interval * 2, max_interval);
-                else interval = max_interval;
-                remaining = interval - 1;
+                if (!remaining && sat_sub(now, last_idle) < 1000ULL) continue;
+                harvested(vcpu->master_event_engine->wait_and_fire_events(0));
                 last_idle = now;
             }
             if (vcpu->state == states::DONE)
@@ -2207,11 +2207,9 @@ insert_list:
             auto& sleepq = vcpu->sleepq;
             if (!sleepq.empty()) usec = min(usec,
                 sat_sub(sleepq.front()->ts_wakeup, now));
-            vcpu->master_event_engine->wait_and_fire_events(usec);
-            if_update_now();
-            last_idle = now;
-            interval = 1;
             remaining = 0;
+            harvested(vcpu->master_event_engine->wait_and_fire_events(usec));
+            last_idle = now;
         }
         return nullptr;
     }
