@@ -2170,23 +2170,12 @@ insert_list:
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
-        constexpr uint32_t initial_window = 512, round_budget = 2048;
-        uint32_t window = initial_window, remaining = 0;
+        // Count switch pairs (out and back for a single runnable peer).
+        // Probe after 32 switches initially and at most 2048 when quiet.
+        constexpr uint32_t initial_interval = 16, max_interval = 1024;
+        uint32_t interval = initial_interval;
         auto vcpu = rq.current->get_vcpu();
-        auto harvested = [&](ssize_t n) {
-            if (n > 0) {
-                // Normalize the probe window by runnable work. This estimate
-                // includes standby threads, and uses no elapsed-time samples.
-                auto total = vcpu->nthreads.load(std::memory_order_relaxed);
-                auto sleeping = vcpu->sleepq.q.size();
-                uint32_t runnable = total > sleeping ? total - sleeping : 1;
-                uint32_t limit = std::max(uint32_t(1), round_budget / runnable);
-                window = remaining ? min(window * 2, limit) : min(initial_window, limit);
-                remaining = window;
-            } else if (n == 0) {
-                if (remaining) --remaining;
-            } else remaining = 0;
-        };
+        uint64_t last_poll_switch = vcpu->switch_count;
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
@@ -2194,8 +2183,16 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (!remaining && sat_sub(now, last_idle) < 1000ULL) continue;
-                harvested(vcpu->master_event_engine->wait_and_fire_events(0));
+                if (vcpu->switch_count - last_poll_switch < uint64_t(interval) * 2 &&
+                    sat_sub(now, last_idle) < 1000ULL) continue;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0)
+                    interval = initial_interval;
+                else if (n == 0)
+                    interval = min(interval + (interval + 1) / 2, max_interval);
+                else
+                    interval = max_interval;
+                last_poll_switch = vcpu->switch_count;
                 last_idle = now;
             }
             if (vcpu->state == states::DONE)
@@ -2207,9 +2204,10 @@ insert_list:
             auto& sleepq = vcpu->sleepq;
             if (!sleepq.empty()) usec = min(usec,
                 sat_sub(sleepq.front()->ts_wakeup, now));
-            remaining = 0;
-            harvested(vcpu->master_event_engine->wait_and_fire_events(usec));
+            vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
+            interval = initial_interval;
+            last_poll_switch = vcpu->switch_count;
         }
         return nullptr;
     }
