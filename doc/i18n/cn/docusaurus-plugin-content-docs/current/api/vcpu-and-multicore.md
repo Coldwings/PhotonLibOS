@@ -112,13 +112,6 @@ int WorkPool::thread_migrate(photon::thread* th = CURRENT, size_t index = -1UL);
 - `wait_and_fire_events(timeout)` —— 阻塞并通过调用 `thread_interrupt(thread*, EOK)` 触发事件；返回已分发的 I/O 事件数（无事件为 0，错误为 -1），不计内部唤醒和超时事件
 - `cancel_wait()` —— 唤醒引擎（通过 eventfd 或等价机制）
 
-仍有可运行协程时，idler 进行非阻塞采集。空采集会产生相当于平滑后的检测成本
-19 倍的冷却时间（目标约为 5% 的空探测时间占比）；有效采集后让出执行权，
-下一轮可继续采集。冷却期间每四轮 idler 检查一次计数器，以分摊检查成本。
-没有可运行任务时，正常的阻塞事件等待绕过冷却。这是延迟与 CPU 开销的权衡，
-不构成实时延迟或全部调度开销的上限保证。
-
-
 ### CascadingEventEngine
 
 用于复杂的多 FD 等待。不会阻塞 vCPU —— 只阻塞调用它的光子协程：

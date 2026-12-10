@@ -114,14 +114,6 @@ Per-vCPU, drives the idle loop:
 - `wait_and_fire_events(timeout)` — block and fire events by calling `thread_interrupt(thread*, EOK)`; returns the number of delivered I/O events (0 for none, -1 on error), excluding internal wakeup/timeout events
 - `cancel_wait()` — wake the engine (via eventfd or equivalent)
 
-When runnable threads remain, the idler polls without blocking. An empty probe
-incurs a cooldown of 19 times its smoothed counter cost (roughly a 5% empty-probe
-budget); a productive probe may be followed by another probe after yielding.
-Counter checks during cooldown are amortized over four idler rounds. With no
-runnable work, normal blocking event waits bypass the cooldown. This is a
-latency/CPU tradeoff, not a real-time latency or total scheduler-overhead bound.
-
-
 ### CascadingEventEngine
 
 For complex multi-FD waits. Does NOT block the vCPU — only the calling photon thread:
