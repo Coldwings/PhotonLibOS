@@ -1155,22 +1155,6 @@ R"(
         return th;
     }
 
-    // Counter units suffice for relative costs; no frequency conversion is needed.
-    // This is an approximate sample, not a serialized benchmark. A compiler
-    // barrier keeps the engine call between samples without paying for CPU fences.
-    // Like the timestamp updater, this assumes a usable CPU counter.
-    __attribute__((always_inline)) static inline uint64_t cpu_ticks() {
-    #if defined(__x86_64__)
-        uint32_t low, hi;
-        asm volatile("rdtsc" : "=a"(low), "=d"(hi) :: "memory");
-        return ((uint64_t)hi << 32) | low;
-    #elif defined(__aarch64__)
-        uint64_t ticks;
-        asm volatile("mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
-        return ticks;
-    #endif
-    }
-
 #if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
 #include <sys/auxv.h>
     struct MimicVDSOTimeX86 {
@@ -1225,6 +1209,12 @@ R"(
             return nullptr;
         }
 
+        __attribute__((always_inline)) static inline uint64_t rdtsc64() {
+            uint32_t low, hi;
+            asm volatile("rdtsc" : "=a"(low), "=d"(hi) : :);
+            return ((uint64_t)hi << 32) | low;
+        }
+
         operator bool() const { return vp; }
 
         uint64_t get_now(bool accurate = false) {
@@ -1239,7 +1229,7 @@ R"(
             } while (unlikely(last != vp->cycle_last));
             if (unlikely(accurate)) {
                 auto rns = ns;
-                auto cycles = cpu_ticks();
+                auto cycles = rdtsc64();
                 if (likely(cycles > last))
                     rns += ((cycles - last) * vp->mult) >> vp->shift;
                 return last_now = sec * US_PER_SEC + rns / NS_PER_US;
@@ -1292,28 +1282,6 @@ R"(
     #endif
     }
     static uint32_t last_tsc = 0;
-    // The idler already samples the counter for its polling deadline. Reuse
-    // that sample instead of reading it again in yield and sleepq processing.
-    static inline void update_now_from_ticks(uint64_t ticks) {
-#if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
-        if (likely(__mimic_vdso_time_x86)) {
-            photon::now = __mimic_vdso_time_x86.get_now();
-            return;
-        }
-#endif
-        if (likely(ts_updater.load(std::memory_order_relaxed))) return;
-#if defined(__x86_64__)
-        uint32_t tsc = ticks >> 20;
-#elif defined(__aarch64__)
-        uint64_t freq;
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        uint32_t tsc = (ticks << 10) / freq;
-#endif
-        if (unlikely(last_tsc != tsc)) {
-            last_tsc = tsc;
-            update_now();
-        }
-    }
     static inline bool if_update_now(bool accurate = false) {
 #if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
         if (likely(__mimic_vdso_time_x86)) {
@@ -2202,49 +2170,33 @@ insert_list:
     }
     static void* idler(void*) {
         RunQ rq;
+        if_update_now();
         auto last_idle = now;
-        uint64_t last_poll = cpu_ticks(), cooldown = 0, empty_cost = 0;
-        update_now_from_ticks(last_poll);
+        uint32_t interval = 1, remaining = 0;
+        constexpr uint32_t max_interval = 1024;
         auto vcpu = rq.current->get_vcpu();
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined<false>(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
                    likely(try_work_stealing(vcpu))) {
-                // Time was refreshed before entering this round. Sample again
-                // after resuming, never across another coroutine's execution.
                 rq.current->error_number = 0;
                 auto sw = AtomicRunQ(rq).goto_next();
                 switch_context(sw.from, sw.to);
                 if (vcpu->state == states::DONE)
                     break;
-                auto start = cpu_ticks();
-                auto sampled = start;
-                // Keep the old 1ms check as a safety net for counter skew or
-                // a preempted first sample, not as the normal polling interval.
-                if (start - last_poll >= cooldown || sat_sub(now, last_idle) >= 1000ULL) {
-                    auto n = vcpu->master_event_engine->wait_and_fire_events(0);
-                    auto end = cpu_ticks();
-                    sampled = end;
-                    cooldown = 0;
-                    if (n <= 0) {
-                        auto cost = min(end - start, UINT64_MAX / 32);
-                        if (!cost) cost = 1;
-                        // Smooth both directions and cap outliers: neither CPU
-                        // reordering nor OS preemption should dictate the next gap.
-                        if (!empty_cost) empty_cost = cost;
-                        else {
-                            cost = min(cost, empty_cost * 2);
-                            if (cost < empty_cost / 2) cost = empty_cost / 2;
-                            empty_cost = (empty_cost * 7 + cost) / 8;
-                        }
-                        // Approximately 5% empty-probe time under continuous load.
-                        // Productive calls do not incur this debt; errors do.
-                        cooldown = empty_cost * 19;
-                    }
-                    last_poll = end;
+                // Reuse the ordinary coarse clock for sleepq and the fallback.
+                // Rounds express backoff, not a fixed wall-clock interval.
+                if_update_now();
+                if (remaining && sat_sub(now, last_idle) < 1000ULL) {
+                    --remaining;
+                    continue;
                 }
-                update_now_from_ticks(sampled);
-                if (sampled == last_poll) last_idle = now;
+                auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                if (n > 0) interval = 1;
+                else if (n == 0) interval = min(interval * 2, max_interval);
+                else interval = max_interval;
+                remaining = interval - 1;
+                last_idle = now;
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2256,10 +2208,10 @@ insert_list:
             if (!sleepq.empty()) usec = min(usec,
                 sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
+            if_update_now();
             last_idle = now;
-            last_poll = cpu_ticks();
-            update_now_from_ticks(last_poll);
-            cooldown = 0;
+            interval = 1;
+            remaining = 0;
         }
         return nullptr;
     }

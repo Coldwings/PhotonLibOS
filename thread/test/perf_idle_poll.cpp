@@ -10,7 +10,7 @@ OF ANY KIND, either express or implied. See the License for details.
 
 // Linux-only, deliberately not registered with ctest. Build/run the SAME file
 // against the baseline and candidate libraries. Pin both runs to the same CPU.
-// Usage: perf-idle-poll epoll|epoll-ng|iouring period_us samples instrument delay_ns work_ns waiters spinners burst
+// Usage: perf-idle-poll epoll|epoll-ng|iouring period_us samples instrument delay_ns work_ns waiters spinners burst quiet_us variable_work
 // period_us=0 measures pure yield throughput for 500ms. Otherwise a continuously
 // yielding thread competes with a thread repeatedly arming/waiting on a timerfd.
 // instrument=1 wraps the engine to count/time probes (perturbs the controller);
@@ -20,6 +20,8 @@ OF ANY KIND, either express or implied. See the License for details.
 // waiters is the number of timerfd coroutines; samples is PER WAITER.
 // spinners=0 tests an otherwise idle vCPU; burst=1 arms all fds to the same
 // absolute deadline each round (use a period long enough to arm the batch).
+// quiet_us sleeps before each independent timer arm, exercising the first event
+// after empty polling. variable_work cycles computation through 0/1/25 * work_ns.
 #include <photon/photon.h>
 #include <photon/io/fd-events.h>
 #include <photon/common/alog.h>
@@ -79,11 +81,13 @@ int main(int argc, char** argv) {
     size_t waiters = argc > 7 ? strtoull(argv[7], nullptr, 10) : 1;
     size_t spinners = argc > 8 ? strtoull(argv[8], nullptr, 10) : 1;
     bool burst = argc > 9 && atoi(argv[9]);
+    uint64_t quiet = argc > 10 ? strtoull(argv[10], nullptr, 10) : 0;
+    bool variable_work = argc > 11 && atoi(argv[11]);
     uint64_t engine = !strcmp(name, "epoll") ? photon::INIT_EVENT_EPOLL :
                       !strcmp(name, "epoll-ng") ? photon::INIT_EVENT_EPOLL_NG :
                       !strcmp(name, "iouring") ? photon::INIT_EVENT_IOURING : 0;
     if (!engine || !samples || !waiters || samples > SIZE_MAX / waiters ||
-        (delay && !instrument)) {
+        (delay && !instrument) || (quiet && burst)) {
         fprintf(stderr, "invalid engine/samples/waiters; delay requires instrument=1\n");
         return 2;
     }
@@ -108,9 +112,9 @@ int main(int argc, char** argv) {
         if (original->wait_and_fire_events(0) < 0) return 1;
         probe_cost.add(ns() - start);
     }
-    printf("engine=%s period_us=%lu samples=%lu instrument=%d delay_ns=%lu work_ns=%lu waiters=%zu spinners=%zu burst=%d "
+    printf("engine=%s period_us=%lu samples=%lu instrument=%d delay_ns=%lu work_ns=%lu waiters=%zu spinners=%zu burst=%d quiet_us=%lu variable_work=%d "
            "clock_min_ns=%lu clock_avg_ns=%.2f probe_min_ns=%lu probe_avg_ns=%.2f\n",
-           name, period, samples, instrument, delay, work, waiters, spinners, burst, clock_cost.min(), clock_cost.mean(),
+           name, period, samples, instrument, delay, work, waiters, spinners, burst, quiet, variable_work, clock_cost.min(), clock_cost.mean(),
            probe_cost.min(), probe_cost.mean());
     meter.probes = {}; meter.empty = meter.errors = 0;
 
@@ -151,7 +155,8 @@ int main(int argc, char** argv) {
             while (!stop) {
                 if (work) {
                     auto start = ns();
-                    while (ns() - start < work) {}
+                    auto span = variable_work ? work * (yields % 3 == 0 ? 0 : yields % 3 == 1 ? 1 : 25) : work;
+                    while (ns() - start < span) {}
                 }
                 ++yields;
                 photon::thread_yield();
@@ -169,6 +174,7 @@ int main(int argc, char** argv) {
                         // reached this round. No ready spinner is required.
                         ready.signal(1);
                     } else {
+                        if (quiet) photon::thread_usleep(quiet);
                         at = ns() + period * 1000;
                         if (arm(fds[i], at) < 0) {
                             perror("timerfd_settime"); failed = true; break;
