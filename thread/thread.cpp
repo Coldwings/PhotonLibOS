@@ -1292,6 +1292,28 @@ R"(
     #endif
     }
     static uint32_t last_tsc = 0;
+    // The idler already samples the counter for its polling deadline. Reuse
+    // that sample instead of reading it again in yield and sleepq processing.
+    static inline void update_now_from_ticks(uint64_t ticks) {
+#if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
+        if (likely(__mimic_vdso_time_x86)) {
+            photon::now = __mimic_vdso_time_x86.get_now();
+            return;
+        }
+#endif
+        if (likely(ts_updater.load(std::memory_order_relaxed))) return;
+#if defined(__x86_64__)
+        uint32_t tsc = ticks >> 20;
+#elif defined(__aarch64__)
+        uint64_t freq;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        uint32_t tsc = (ticks << 10) / freq;
+#endif
+        if (unlikely(last_tsc != tsc)) {
+            last_tsc = tsc;
+            update_now();
+        }
+    }
     static inline bool if_update_now(bool accurate = false) {
 #if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
         if (likely(__mimic_vdso_time_x86)) {
@@ -1342,6 +1364,7 @@ R"(
         return -1;
     }
 
+    template<bool UpdateTime = true>
     inline __attribute__((always_inline))
     int resume_threads_inlined(vcpu_t* vcpu, const RunQ& runq)
     {
@@ -1362,7 +1385,7 @@ R"(
             if (!count) return 0;
             else goto insert_list;
         }
-        if_update_now();
+        if (UpdateTime) if_update_now();
         do {
             auto th = sleepq.front();
             if (th->ts_wakeup > now) break;
@@ -2181,24 +2204,27 @@ insert_list:
         RunQ rq;
         auto last_idle = now;
         uint64_t last_poll = cpu_ticks(), cooldown = 0, empty_cost = 0;
-        int skip_checks = 0;
+        update_now_from_ticks(last_poll);
         auto vcpu = rq.current->get_vcpu();
         while (vcpu->state != states::DONE) {
-            while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
+            while (unlikely(resume_threads_inlined<false>(vcpu, rq) > 0) ||
                    likely(!AtomicRunQ(rq).single())   ||
                    likely(try_work_stealing(vcpu))) {
-                thread_yield();
+                // Time was refreshed before entering this round. Sample again
+                // after resuming, never across another coroutine's execution.
+                rq.current->error_number = 0;
+                auto sw = AtomicRunQ(rq).goto_next();
+                switch_context(sw.from, sw.to);
                 if (vcpu->state == states::DONE)
                     break;
-                // Amortize counter reads across fast yield loops while cooling
-                // down. Productive probes still get checked on the next round.
-                if (skip_checks) { --skip_checks; continue; }
                 auto start = cpu_ticks();
+                auto sampled = start;
                 // Keep the old 1ms check as a safety net for counter skew or
                 // a preempted first sample, not as the normal polling interval.
                 if (start - last_poll >= cooldown || sat_sub(now, last_idle) >= 1000ULL) {
                     auto n = vcpu->master_event_engine->wait_and_fire_events(0);
                     auto end = cpu_ticks();
+                    sampled = end;
                     cooldown = 0;
                     if (n <= 0) {
                         auto cost = min(end - start, UINT64_MAX / 32);
@@ -2216,9 +2242,9 @@ insert_list:
                         cooldown = empty_cost * 19;
                     }
                     last_poll = end;
-                    last_idle = now;
                 }
-                skip_checks = cooldown ? 3 : 0;
+                update_now_from_ticks(sampled);
+                if (sampled == last_poll) last_idle = now;
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2232,8 +2258,8 @@ insert_list:
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
             last_poll = cpu_ticks();
+            update_now_from_ticks(last_poll);
             cooldown = 0;
-            skip_checks = 0;
         }
         return nullptr;
     }
