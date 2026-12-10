@@ -1155,6 +1155,15 @@ R"(
         return th;
     }
 
+#if defined(__x86_64__)
+    __attribute__((always_inline)) static inline uint64_t rdtsc64() {
+        uint32_t low, hi;
+        asm volatile("rdtsc" : "=a"(low), "=d"(hi) : :);
+        return ((uint64_t)hi << 32) | low;
+    }
+
+#endif
+
 #if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
 #include <sys/auxv.h>
     struct MimicVDSOTimeX86 {
@@ -1207,12 +1216,6 @@ R"(
                     return (vgtod_data*)(strtol(line, NULL, 16) + 0x80);
             }
             return nullptr;
-        }
-
-        __attribute__((always_inline)) static inline uint64_t rdtsc64() {
-            uint32_t low, hi;
-            asm volatile("rdtsc" : "=a"(low), "=d"(hi) : :);
-            return ((uint64_t)hi << 32) | low;
         }
 
         operator bool() const { return vp; }
