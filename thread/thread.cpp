@@ -1155,14 +1155,21 @@ R"(
         return th;
     }
 
-#if defined(__x86_64__)
-    __attribute__((always_inline)) static inline uint64_t rdtsc64() {
+    // Counter units suffice for relative costs; no frequency conversion is needed.
+    // This is an approximate sample, not a serialized benchmark. A compiler
+    // barrier keeps the engine call between samples without paying for CPU fences.
+    // Like the timestamp updater, this assumes a usable CPU counter.
+    __attribute__((always_inline)) static inline uint64_t cpu_ticks() {
+    #if defined(__x86_64__)
         uint32_t low, hi;
-        asm volatile("rdtsc" : "=a"(low), "=d"(hi) : :);
+        asm volatile("rdtsc" : "=a"(low), "=d"(hi) :: "memory");
         return ((uint64_t)hi << 32) | low;
+    #elif defined(__aarch64__)
+        uint64_t ticks;
+        asm volatile("mrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
+        return ticks;
+    #endif
     }
-
-#endif
 
 #if defined(__x86_64__) && defined(__linux__) && defined(ENABLE_MIMIC_VDSO)
 #include <sys/auxv.h>
@@ -1232,7 +1239,7 @@ R"(
             } while (unlikely(last != vp->cycle_last));
             if (unlikely(accurate)) {
                 auto rns = ns;
-                auto cycles = rdtsc64();
+                auto cycles = cpu_ticks();
                 if (likely(cycles > last))
                     rns += ((cycles - last) * vp->mult) >> vp->shift;
                 return last_now = sec * US_PER_SEC + rns / NS_PER_US;
@@ -2173,6 +2180,8 @@ insert_list:
     static void* idler(void*) {
         RunQ rq;
         auto last_idle = now;
+        uint64_t last_poll = cpu_ticks(), cooldown = 0, empty_cost = 0;
+        int skip_checks = 0;
         auto vcpu = rq.current->get_vcpu();
         while (vcpu->state != states::DONE) {
             while (unlikely(resume_threads_inlined(vcpu, rq) > 0) ||
@@ -2181,10 +2190,35 @@ insert_list:
                 thread_yield();
                 if (vcpu->state == states::DONE)
                     break;
-                if (unlikely(sat_sub(now, last_idle) >= 1000ULL)) {
-                    vcpu->master_event_engine->wait_and_fire_events(0);
+                // Amortize counter reads across fast yield loops while cooling
+                // down. Productive probes still get checked on the next round.
+                if (skip_checks) { --skip_checks; continue; }
+                auto start = cpu_ticks();
+                // Keep the old 1ms check as a safety net for counter skew or
+                // a preempted first sample, not as the normal polling interval.
+                if (start - last_poll >= cooldown || sat_sub(now, last_idle) >= 1000ULL) {
+                    auto n = vcpu->master_event_engine->wait_and_fire_events(0);
+                    auto end = cpu_ticks();
+                    cooldown = 0;
+                    if (n <= 0) {
+                        auto cost = min(end - start, UINT64_MAX / 32);
+                        if (!cost) cost = 1;
+                        // Smooth both directions and cap outliers: neither CPU
+                        // reordering nor OS preemption should dictate the next gap.
+                        if (!empty_cost) empty_cost = cost;
+                        else {
+                            cost = min(cost, empty_cost * 2);
+                            if (cost < empty_cost / 2) cost = empty_cost / 2;
+                            empty_cost = (empty_cost * 7 + cost) / 8;
+                        }
+                        // Approximately 5% empty-probe time under continuous load.
+                        // Productive calls do not incur this debt; errors do.
+                        cooldown = empty_cost * 19;
+                    }
+                    last_poll = end;
                     last_idle = now;
                 }
+                skip_checks = cooldown ? 3 : 0;
             }
             if (vcpu->state == states::DONE)
                 break;
@@ -2197,6 +2231,9 @@ insert_list:
                 sat_sub(sleepq.front()->ts_wakeup, now));
             vcpu->master_event_engine->wait_and_fire_events(usec);
             last_idle = now;
+            last_poll = cpu_ticks();
+            cooldown = 0;
+            skip_checks = 0;
         }
         return nullptr;
     }

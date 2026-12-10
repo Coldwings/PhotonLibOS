@@ -25,3 +25,7 @@ photon_add_test(test-sleepq-stale-idx test-sleepq-stale-idx.cpp)
 photon_add_test(test-semaphore-lost-wakeup test-semaphore-lost-wakeup.cpp)
 photon_add_test(test-vcpu-local test-vcpu-local.cpp)
 photon_add_test(test-vcpu-local-failure vcpu_local_failure_test.cpp)
+
+if (LINUX)
+    photon_add_test(perf-idle-poll perf_idle_poll.cpp NO_REGISTER)
+endif ()

@@ -26,3 +26,10 @@ if (PHOTON_ENABLE_SPDK)
     photon_add_test(test-spdkbdev test-spdkbdev.cpp)
     photon_add_test(test-spdknvme test-spdknvme.cpp)
 endif()
+
+if (LINUX)
+    photon_add_test(test-fd-events test_fd_events.cpp
+        LIBS ${GOOGLETEST_GTEST_MAIN_LIBRARIES}
+        DEFS $<$<BOOL:${PHOTON_ENABLE_URING}>:PHOTON_URING=on>)
+    set_tests_properties(test-fd-events PROPERTIES TIMEOUT 30)
+endif ()
