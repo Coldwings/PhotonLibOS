@@ -422,6 +422,10 @@ TEST(std, eintr_retries) {
         std::unique_lock<decltype(recursive)> lock(recursive, 1s);
         EXPECT_TRUE(lock.owns_lock());
     }, [&] { hold.unlock(); });
+
+    photon_std::promise<int> p;
+    auto future = p.get_future();
+    retry_interrupted([&] { EXPECT_EQ(42, future.get()); }, [&] { p.set_value(42); });
 }
 
 TEST(std, eintr_deadline) {
@@ -482,6 +486,21 @@ TEST(std, nonpositive_sleep_yields) {
     check([] { photon_std::this_thread::sleep_until(std::chrono::steady_clock::now() - 1s); });
 }
 
+TEST(std, eintr_sleep_and_future) {
+    interrupt_waiter([] {
+        auto start = std::chrono::steady_clock::now();
+        photon_std::this_thread::sleep_for(3ms);
+        EXPECT_GE(std::chrono::steady_clock::now() - start, 2ms);
+    }, false);
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    interrupt_waiter([&] {
+        EXPECT_NO_THROW(EXPECT_EQ(std::future_status::timeout, f.wait_for(3ms)));
+    }, false);
+    p.set_value();
+    f.get();
+}
+
 TEST(std, shutdown_before_park) {
     Mutex mu;
     Lock owner(mu);
@@ -501,6 +520,12 @@ TEST(std, shutdown_before_park) {
 
 TEST(std, expired_absolute_deadline) {
     auto past = std::chrono::steady_clock::time_point::min();
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    auto sender = photon::thread_enable_join(photon::thread_create11([&] { p.set_value(); }));
+    EXPECT_EQ(std::future_status::timeout, f.wait_until(past));
+    photon::thread_join(sender);
+    EXPECT_EQ(std::future_status::ready, f.wait_until(past));
     Mutex mu;
     Lock lock(mu, past);
     EXPECT_TRUE(lock.owns_lock());
@@ -511,6 +536,12 @@ TEST(std, mixed_precision_deadlines) {
     auto check = [](auto last) {
         using Time = decltype(last);
         EXPECT_EQ(0, photon_std::detail::remaining(Time::min()).count());
+
+        photon_std::promise<void> p;
+        auto f = p.get_future();
+        auto sender = photon::thread_enable_join(photon::thread_create11([&] { p.set_value(); }));
+        EXPECT_EQ(std::future_status::ready, f.wait_until(last));
+        photon::thread_join(sender);
 
         Mutex mu;
         Lock lock(mu);
@@ -659,6 +690,106 @@ TEST(std, shared_mutex_expired_wakeup) {
     }
 }
 
+TEST(std, future_timeout_and_consumption) {
+    photon_std::promise<std::unique_ptr<int>> p;
+    auto f = p.get_future();
+    EXPECT_THROW(p.get_future(), std::future_error);
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(0us));
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(1ms));
+    interrupt_waiter([&] { expect_error(EPERM, [&] { f.wait(); }); });
+    EXPECT_TRUE(f.valid());
+    photon_std::thread producer([&] { p.set_value(std::make_unique<int>(42)); });
+    EXPECT_EQ(std::future_status::ready, f.wait_for(1s));
+    EXPECT_EQ(std::future_status::ready, f.wait_for(0us));
+    EXPECT_EQ(42, *f.get());
+    EXPECT_FALSE(f.valid());
+    EXPECT_THROW(f.get(), std::future_error);
+    producer.join();
+}
+
+TEST(std, future_abandon_and_exception) {
+    photon_std::promise<void> p;
+    auto f = p.get_future();
+    photon_std::thread producer([&] { p = photon_std::promise<void>(); });
+    EXPECT_THROW(f.get(), std::future_error);
+    EXPECT_FALSE(f.valid());
+    producer.join();
+    auto next = p.get_future();
+    p.set_exception(std::make_exception_ptr(std::runtime_error("failed")));
+    EXPECT_THROW(next.get(), std::runtime_error);
+    EXPECT_FALSE(next.valid());
+}
+
+TEST(std, future_retry_and_references) {
+    struct Value {
+        int n;
+        explicit Value(int v) : n(v) {
+            if (!v) throw std::runtime_error("invalid");
+        }
+    };
+    photon_std::promise<Value> p;
+    auto f = p.get_future();
+    EXPECT_THROW(p.set_value(0), std::runtime_error);
+    EXPECT_EQ(std::future_status::timeout, f.wait_for(0us));
+    p.set_value(42);
+    EXPECT_THROW(p.set_value(1), std::future_error);
+    EXPECT_EQ(42, f.get().n);
+
+    photon_std::promise<int&> ref;
+    auto result = ref.get_future();
+    int n = 1;
+    ref.set_value(n);
+    EXPECT_EQ(&n, &result.get());
+}
+
+TEST(std, concurrent_setter_after_exception) {
+    struct Value {
+        int n;
+        explicit Value(int v) : n(v) {
+            if (v) return;
+            photon::thread_yield();
+            throw std::runtime_error("invalid");
+        }
+    };
+    photon_std::promise<Value> p;
+    auto f = p.get_future();
+    auto first = photon::thread_create11([&] {
+        EXPECT_THROW(p.set_value(0), std::runtime_error);
+    });
+    auto join = photon::thread_enable_join(first);
+    photon::thread_yield_to(first);
+    EXPECT_NO_THROW(p.set_value(42));
+    photon::thread_join(join);
+    ASSERT_EQ(std::future_status::ready, f.wait_for(0us));
+    EXPECT_EQ(42, f.get().n);
+    try {
+        p.set_exception(std::make_exception_ptr(std::runtime_error("late")));
+        FAIL() << "duplicate setter succeeded";
+    } catch (const std::future_error& e) {
+        EXPECT_EQ(std::make_error_code(std::future_errc::promise_already_satisfied), e.code());
+    }
+}
+
+TEST(std, future_cross_context) {
+    photon_std::promise<int> p;
+    auto f = p.get_future();
+    std::thread producer([&] { p.set_value(42); });
+    EXPECT_EQ(42, f.get());
+    producer.join();
+
+    photon_std::promise<void> done;
+    auto result = done.get_future();
+    photon::semaphore timed_out;
+    std::thread consumer([&] {
+        EXPECT_EQ(std::future_status::timeout, result.wait_for(1ms));
+        timed_out.signal(1);
+        result.get();
+        EXPECT_FALSE(result.valid());
+    });
+    EXPECT_EQ(0, timed_out.wait(1));
+    done.set_value();
+    consumer.join();
+}
 
 } // namespace
 

@@ -434,64 +434,185 @@ int work_pool_init(int vcpu_num = 1, int event_engine = photon::INIT_EVENT_DEFAU
  */
 int work_pool_fini();
 
+namespace detail {
+template<class T>
+struct future_result {
+    std::unique_ptr<T> value;
+    template<class U>
+    void set(U&& v) { value = std::make_unique<T>(std::forward<U>(v)); }
+    T take() { return std::move(*value); }
+};
+
+template<class T>
+struct future_result<T&> {
+    T* value = nullptr;
+    void set(T& v) { value = std::addressof(v); }
+    T& take() { return *value; }
+};
+
+template<>
+struct future_result<void> {
+    void set() {}
+    void take() {}
+};
+
+// A future has one consumer. Registration survives a timeout, so a producer
+// never needs to dereference an object on the consumer's stack.
+class future_signal : private photon::semaphore {
+    enum class state { idle, coroutine, native, ready };
+    std::atomic<state> status{state::idle};
+    std::unique_ptr<photon::Awaiter<photon::StdContext>> native;
+
+public:
+    void publish() {
+        auto prev = status.exchange(state::ready, std::memory_order_acq_rel);
+        if (prev == state::coroutine) signal(1);
+        if (prev == state::native) native->resume();
+    }
+
+    std::future_status wait(uint64_t us) {
+        auto prev = status.load(std::memory_order_acquire);
+        if (prev == state::ready) return std::future_status::ready;
+        if (!us) return std::future_status::timeout;
+
+        auto target = photon::CURRENT ? state::coroutine : state::native;
+        if (target == state::native && !native)
+            native = std::make_unique<photon::Awaiter<photon::StdContext>>();
+        // Either publication wins this race or it sees the registered
+        // destination. Both signals retain an early notification.
+        if (!status.compare_exchange_strong(prev, target, std::memory_order_acq_rel)) {
+            if (prev == state::ready) return std::future_status::ready;
+            __throw_system_error(EBUSY, "future already has a waiter");
+        }
+        int ret = target == state::coroutine
+            ? retry_eintr(after(us), [this](photon::Timeout deadline) {
+                return wait_impl<true>(1, deadline);
+            })
+            : native->suspend(us);
+        if (ret < 0 && (errno != ETIMEDOUT || us == UINT64_MAX))
+            check_result(ret);
+        return status.load(std::memory_order_acquire) == state::ready
+            ? std::future_status::ready : std::future_status::timeout;
+    }
+};
+
+[[noreturn]] void throw_future_error(std::future_errc error);
+
+template<class T>
+struct future_state : future_signal, future_result<T> {
+    std::atomic<bool> retrieved{false};
+    enum class setter { empty, constructing, done };
+    std::atomic<setter> result{setter::empty};
+    std::exception_ptr error;
+
+    bool satisfied() const {
+        return result.load(std::memory_order_relaxed) == setter::done;
+    }
+
+    template<class F>
+    void fulfill(F store) {
+        // A throwing constructor leaves the promise available to another
+        // setter. It may yield to that setter on the same vCPU.
+        auto expected = setter::empty;
+        while (!result.compare_exchange_strong(expected, setter::constructing,
+                                               std::memory_order_acquire)) {
+            if (expected == setter::done)
+                throw_future_error(std::future_errc::promise_already_satisfied);
+            if (photon::CURRENT) photon::thread_yield();
+            else std::this_thread::yield();
+            expected = setter::empty;
+        }
+        try {
+            store();
+        } catch (...) {
+            result.store(setter::empty, std::memory_order_release);
+            throw;
+        }
+        result.store(setter::done, std::memory_order_release);
+        publish();
+    }
+};
+} // namespace detail
+
+template<typename T> class promise;
+
 template<typename T>
 class future {
-    using pf = photon::Future<T>;
-    std::shared_ptr<pf> _fut;
+    friend class promise<T>;
+    using State = detail::future_state<T>;
+    std::shared_ptr<State> state;
+
+    explicit future(const std::shared_ptr<State>& s) : state(s) {}
+
 public:
-    future(std::shared_ptr<pf>& fut) : _fut(fut) { }
-    bool valid() { return true; }
-    T get() { return _fut->get(); }
+    future() noexcept = default;
+    future(future&&) noexcept = default;
+    future& operator=(future&&) noexcept = default;
+    bool valid() const noexcept { return bool(state); }
 
-    std::future_status wait(uint64_t timeout = -1) const {
-        int ret = _fut->wait(timeout);
-        return (ret == 0) ? std::future_status::ready  :
-                            std::future_status::timeout;
+    T get() {
+        if (wait() != std::future_status::ready)
+            __throw_system_error(ETIMEDOUT, "future interrupted before publication");
+        auto s = std::move(state);
+        if (!s->satisfied())
+            detail::throw_future_error(std::future_errc::broken_promise);
+        if (s->error) std::rethrow_exception(s->error);
+        return s->take();
     }
 
-    template< class Rep, class Period >
-    std::future_status wait_for( const std::chrono::duration<Rep,Period>& duration ) const {
-        return wait(__duration_to_microseconds(duration));
+    std::future_status wait(uint64_t timeout = UINT64_MAX) const {
+        if (!valid()) detail::throw_future_error(std::future_errc::no_state);
+        return state->wait(timeout);
     }
 
-    template< class Clock, class Duration >
-    std::future_status wait_until( const std::chrono::time_point<Clock,Duration>& timeout_time ) const {
-        auto dt = timeout_time - Clock::now();
-        return (dt.count() < 0) ? wait(0) : wait_for(dt);
+    template<class Rep, class Period>
+    std::future_status wait_for(const std::chrono::duration<Rep, Period>& d) const {
+        return wait(__duration_to_microseconds(d));
+    }
+
+    template<class Clock, class Duration>
+    std::future_status wait_until(const std::chrono::time_point<Clock, Duration>& t) const {
+        return wait_for(detail::remaining(t));
     }
 };
 
 template<typename T>
 class promise {
-    using pf = photon::Future<T>;
-    std::shared_ptr<pf> _fut { new pf };
+    using State = detail::future_state<T>;
+    std::shared_ptr<State> state = std::make_shared<State>();
+
+    State& checked() {
+        if (!state) detail::throw_future_error(std::future_errc::no_state);
+        return *state;
+    }
+
 public:
+    promise() = default;
+    promise(promise&&) noexcept = default;
+    promise& operator=(promise&& other) noexcept {
+        promise(std::move(other)).swap(*this);
+        return *this;
+    }
+
+    ~promise() {
+        if (state && !state->satisfied())
+            state->publish();
+    }
+
     future<T> get_future() {
-        return {_fut};
+        if (checked().retrieved.exchange(true, std::memory_order_relaxed))
+            detail::throw_future_error(std::future_errc::future_already_retrieved);
+        return future<T>(state);
     }
-    void swap( promise& other ) noexcept {
-        _fut.swap(other._fut);
-    }
-    template<typename P>
-    void set_value( P&& value ) {
-        _fut->get_promise().set_value(std::forward<P>(value));
-    }
-};
+    void swap(promise& other) noexcept { state.swap(other.state); }
 
-template<>
-class future<void> : public future<bool> {
-public:
-    future(future<bool> fut) : future<bool>(fut) { }
-};
-
-template<>
-class promise<void> : public promise<bool> {
-public:
-    future<void> get_future() {
-        return {promise<bool>::get_future()};
+    template<typename... Args>
+    void set_value(Args&&... args) {
+        checked().fulfill([&] { state->set(std::forward<Args>(args)...); });
     }
-    void set_value() {
-        promise<bool>::set_value(true);
+    void set_exception(std::exception_ptr error) {
+        if (!error) __throw_system_error(EINVAL, "empty promise exception");
+        checked().fulfill([&] { state->error = std::move(error); });
     }
 };
 
