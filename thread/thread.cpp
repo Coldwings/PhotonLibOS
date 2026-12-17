@@ -1887,30 +1887,41 @@ insert_list:
         splock->unlock();
     }
     int mutex::lock(Timeout timeout) {
-        if (try_lock() == 0) return 0;
+        if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) return 0;
+        const auto direct = retries / 2;
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
-            if (try_lock() == 0) return 0;
+            // Avoid exclusive cache traffic at first. Read-only probes can
+            // miss short releases across cores, so spend the second half of
+            // the same yield budget competing directly before queueing.
+            if ((re <= direct || !owner.load(std::memory_order_relaxed)) &&
+                try_lock() == 0)
+                return 0;
         }
     again:
-        splock.lock();
-        if (try_lock() == 0) {
-            splock.unlock();
+        q.lock.lock();
+        if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) {
+            q.lock.unlock();
             return 0;
         }
-
         if (timeout.expired()) {
+            q.lock.unlock();
             errno = ETIMEDOUT;
-            splock.unlock();
             return -1;
         }
-
-        int ret = thread_usleep_defer(timeout,
-            &q, &spinlock_unlock, &splock);
+        auto r = prepare_usleep(timeout, &q, {}, true);
+        // As in waitq::wait, the sleeper is already off the runq and
+        // pinned to this vCPU by its sleepq entry until we switch.
+        q.lock.unlock();
+        switch_context(r.from, r.to);
+        assert(!r.from->waitq);
+        int ret = r.from->set_error_number();
         if (likely(ret < 0 && errno == -1)) {
             auto o = owner.load(std::memory_order_acquire);
-            if (unlikely(o != CURRENT)) { assert(_contending); goto again; }
+            // A plain thread_interrupt(th, -1) also produces this wake
+            // reason, even when unlock normally hands off ownership.
+            if (unlikely(o != CURRENT)) goto again;
         }
         return waitq_translate_errno(ret);
     }
@@ -1923,7 +1934,6 @@ insert_list:
     }
     inline void do_mutex_unlock(mutex* m)
     {
-        SCOPED_LOCK(m->splock);
         while (true) {
             locker<spinlock> guard(m->q.lock);
             auto th = m->q.front();

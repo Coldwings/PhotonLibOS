@@ -1919,6 +1919,57 @@ TEST(intrusive_list, split) {
 
 }
 
+TEST(mutex, wake_without_handoff_requeues) {
+    for (bool contending : {false, true}) {
+        photon::mutex m(0, contending);
+        photon::scoped_lock owner(m);
+        bool acquired = false;
+        auto th = thread_create11([&] {
+            photon::scoped_lock lock(m);
+            acquired = true;
+        });
+        auto join = thread_enable_join(th);
+        thread_yield_to(th);
+        thread_interrupt(th, -1);
+        thread_yield_to(th);
+        EXPECT_EQ(SLEEPING, thread_stat(th));
+        EXPECT_FALSE(acquired);
+        owner.unlock();
+        thread_join(join);
+        EXPECT_TRUE(acquired);
+    }
+}
+
+TEST(mutex, handoff_skips_interrupted_waiter) {
+    photon::mutex m(0);
+    m.lock();
+    int order = 0;
+    auto first = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(0, order++);
+        m.unlock();
+    }));
+    auto victim = thread_create11([&] {
+        EXPECT_EQ(-1, m.lock());
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto second = thread_enable_join(victim);
+    auto third = thread_enable_join(thread_create11([&] {
+        EXPECT_EQ(0, m.lock());
+        EXPECT_EQ(1, order++);
+        m.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(victim, EINTR);
+    m.unlock();
+    // The first waiter owns the mutex even before it runs.
+    EXPECT_EQ(-1, m.try_lock());
+    thread_join(first);
+    thread_join(second);
+    thread_join(third);
+    EXPECT_EQ(2, order);
+}
+
 TEST(condition_variable, notify_as_soon_as_sleeping) {
     photon::condition_variable cv;
     auto waiter = CURRENT;

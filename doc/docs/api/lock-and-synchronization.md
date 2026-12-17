@@ -122,7 +122,7 @@ public:
 |-----------|-------|
 | `spinlock` | Exponential backoff |
 | `ticket_spinlock` | FIFO ordering, no starvation |
-| `mutex` | Two-phase: CAS → yield retries → wait queue with `thread_usleep_defer` |
+| `mutex` | CAS, bounded yield retries, then a wait queue |
 | `recursive_mutex` | Re-entrant mutex |
 | `seq_mutex` | FIFO mutex |
 | `condition_variable` | Extends `waitq`, supports predicate-based wait |
@@ -135,15 +135,17 @@ public:
 
 ### mutex
 
-`photon::mutex` uses a two-phase protocol:
+`mutex::lock()` checks the owner before the first CAS and during the
+first half of its yield retries. In the remaining retries it attempts
+the CAS directly to catch short releases under contention. The default
+budget is still 100 yields. The final attempt and queue insertion share
+the same lock with successor selection. Once the waiter is on both the wait
+queue and its vCPU's sleep queue, it can release the queue lock before
+switching stacks. The sleep queue keeps it on the original vCPU.
 
-1. Fast path: try `CAS` to acquire the lock without yielding.
-2. Contended path: retry a few times with `thread_yield()`.
-3. If still contended: push the current thread onto a wait queue and call `thread_usleep_defer()` to release the spinlock without an extra context switch.
-
-### Defer-based unlock on sleep
-
-`thread_usleep_defer(timeout, defer, arg)` executes the `defer` callback immediately after the context switch. This is what lets `mutex::unlock()` release its internal spinlock while the thread is going to sleep — without an extra round-trip through the scheduler.
+By default, unlock assigns ownership to the first queued waiter before
+making it runnable. With `contending=true`, unlock clears the owner and
+the woken waiter must compete again.
 
 ### Notifications
 
