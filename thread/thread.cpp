@@ -1894,11 +1894,19 @@ insert_list:
     }
 
     int mutex::lock(Timeout timeout) {
+        return lock_impl<false>(timeout);
+    }
+    template<bool CancelOnShutdown>
+    int mutex::lock_impl(Timeout timeout) {
         if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) return 0;
         const auto direct = retries / 2;
         for (auto re = retries; re; --re) {
             int ret = thread_yield();
             if (unlikely(ret)) { errno = ret; return -1; }
+            if (CancelOnShutdown && unlikely(deadline_reached(timeout))) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
             // Avoid exclusive cache traffic at first. Read-only probes can
             // miss short releases across cores, so spend the second half of
             // the same yield budget competing directly before queueing.
@@ -1908,19 +1916,26 @@ insert_list:
         }
     again:
         q.lock.lock();
-        if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) {
-            q.lock.unlock();
-            return 0;
-        }
-        if (timeout.expired()) {
+        // A wake without ownership still has to meet the original deadline.
+        if (CancelOnShutdown && unlikely(deadline_reached(timeout))) {
             q.lock.unlock();
             errno = ETIMEDOUT;
             return -1;
         }
-        auto r = prepare_usleep(timeout, &q, {}, true);
+        if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) {
+            q.lock.unlock();
+            return 0;
+        }
+        if (!CancelOnShutdown && timeout.expired()) {
+            q.lock.unlock();
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        auto r = prepare_usleep(timeout, &q, {}, true, CancelOnShutdown);
         // As in waitq::wait, the sleeper is already off the runq and
         // pinned to this vCPU by its sleepq entry until we switch.
         q.lock.unlock();
+        if (CancelOnShutdown && !r.from) return -1;
         switch_context(r.from, r.to);
         assert(!r.from->waitq);
         int ret = r.from->set_error_number();
@@ -1979,12 +1994,19 @@ insert_list:
     }
 
     int recursive_mutex::lock(Timeout timeout) {
-        if (owner == CURRENT || mutex::lock(timeout) == 0) {
+        return lock_impl<false>(timeout);
+    }
+    template<bool CancelOnShutdown>
+    int recursive_mutex::lock_impl(Timeout timeout) {
+        if (owner == CURRENT || mutex::lock_impl<CancelOnShutdown>(timeout) == 0) {
             recursive_count++;
             return 0;
         }
         return -1;
     }
+
+    template int mutex::lock_impl<true>(Timeout);
+    template int recursive_mutex::lock_impl<true>(Timeout);
 
     int recursive_mutex::try_lock() {
         if (owner == CURRENT || mutex::try_lock() == 0) {
@@ -2013,15 +2035,26 @@ insert_list:
     int spinlock_lock(void* arg) {
         return ((spinlock*)arg)->lock();
     }
-    static int cvar_do_wait(wait_queue* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*)) {
+    static int cvar_do_wait(wait_queue* q, void* m, Timeout timeout, int(*lock)(void*), void(*unlock)(void*), bool cancel_on_shutdown = false) {
         assert(m);
         if (!m)
             LOG_ERROR_RETURN(EINVAL, -1, "there must be a lock");
-        int ret = thread_usleep_defer(timeout, q, unlock, m);
+        auto r = prepare_usleep(timeout, q, {}, false, cancel_on_shutdown);
+        if (!r.from) return -1;  // Still holding m.
+        int ret = sleep_with_defer(r, unlock, m);
         auto en = ret < 0 ? errno : 0;
         while (true) {
             int lock_ret = lock(m);
             if (lock_ret == 0) break;
+            // Remember a shutdown interrupt during relock. Restore ownership
+            // before reporting it, without polling flags after a normal wake.
+            if (cancel_on_shutdown && (errno == EINTR || errno == EPERM)) {
+                if (errno == EPERM) {
+                    ret = -1;
+                    en = EPERM;
+                }
+                continue;
+            }
             LOG_ERROR("failed to get mutex lock, ` `, try again", VALUE(ret), ERRNO());
             thread_usleep(1000, nullptr);
         }
@@ -2033,6 +2066,9 @@ insert_list:
     {
         return cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock);
     }
+    int condition_variable::wait_interruptible(mutex* m, Timeout timeout) {
+        return cvar_do_wait(&q, m, timeout, mutex_lock, mutex_unlock, true);
+    }
     int condition_variable::wait(spinlock* m, Timeout timeout)
     {
         return cvar_do_wait(&q, m, timeout, spinlock_lock, spinlock_unlock);
@@ -2041,8 +2077,9 @@ insert_list:
     // A positive result means a grant, zero a plain wake, and -1 an error.
     static __attribute__((noinline)) int semaphore_sleep(
             wait_queue* queue, locker<spinlock>& guard, uint64_t count,
-            Timeout timeout) {
-        auto r = prepare_usleep(timeout, queue, {}, true);
+            Timeout timeout, bool cancel_on_shutdown) {
+        auto r = prepare_usleep(timeout, queue, {}, true, cancel_on_shutdown);
+        if (!r.from) return -1;
         r.from->semaphore_count = count;
         guard.unlock();
         switch_context(r.from, r.to);
@@ -2053,6 +2090,10 @@ insert_list:
     }
 
     int semaphore::wait_interruptible(uint64_t count, Timeout timeout) {
+        return wait_impl<false>(count, timeout);
+    }
+    template<bool CancelOnShutdown>
+    int semaphore::wait_impl(uint64_t count, Timeout timeout) {
         if (count == 0) return 0;
         while (true) {
             locker<spinlock> guard(q.lock);
@@ -2067,8 +2108,9 @@ insert_list:
                 errno = ETIMEDOUT;
                 return -1;
             }
-            int ret = semaphore_sleep(&q, guard, count, timeout);
+            int ret = semaphore_sleep(&q, guard, count, timeout, CancelOnShutdown);
             if (ret > 0) return 0;
+            if (guard) return ret;  // shutdown prevented enqueue
             if (!m_ooo_resume) {
                 // Cancellation can expose an eligible follower even when
                 // nobody else will signal. Preserve the original reason.
@@ -2081,6 +2123,8 @@ insert_list:
             if (ret < 0) return ret;
         }
     }
+
+    template int semaphore::wait_impl<true>(uint64_t, Timeout);
 
     void semaphore::grant_waiters(uint64_t added, locker<spinlock>& guard) {
         thread_list ready;
@@ -2215,6 +2259,7 @@ insert_list:
         }
     }
 
+    template<bool CancelOnShutdown>
     int qrwlock::lock_slow(int mode, Timeout timeout) {
         auto& cv = mode == WLOCK ? cv_unique : cv_shared;
         auto q = &cv.q;
@@ -2233,8 +2278,9 @@ insert_list:
                 return -1;
             }
             if (try_lock(mode) == 0) return 0;
-            auto r = prepare_usleep(timeout, q, {}, true);
+            auto r = prepare_usleep(timeout, q, {}, true, CancelOnShutdown);
             guard.unlock();
+            if (CancelOnShutdown && !r.from) return -1;
             switch_context(r.from, r.to);
             assert(!r.from->waitq);
             int ret = waitq_translate_errno(r.from->set_error_number());
@@ -2243,6 +2289,11 @@ insert_list:
             if (timeout.expiration() == UINT64_MAX && try_lock(mode) == 0) return 0;
         }
     }
+
+    int qrwlock::lock_slow(int mode, Timeout timeout) {
+        return lock_slow<false>(mode, timeout);
+    }
+    template int qrwlock::lock_slow<true>(int, Timeout);
 
     void qrwlock::unlock_slow(bool saturated) {
         thread_list ready;

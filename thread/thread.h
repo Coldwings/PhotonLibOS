@@ -324,6 +324,9 @@ namespace photon
         }
 
     protected:
+        // The std-compatible wrappers also honor shutdown before parking.
+        template<bool CancelOnShutdown>
+        int lock_impl(Timeout timeout);
         std::atomic<thread*> owner{nullptr};
         uint16_t retries;
         spinlock splock;
@@ -343,6 +346,8 @@ namespace photon
         int try_lock();
         void unlock();
     protected:
+        template<bool CancelOnShutdown>
+        int lock_impl(Timeout timeout);
         int32_t recursive_count = 0;
     };
 
@@ -471,6 +476,7 @@ namespace photon
         int notify_all()     { return resume_all(); }
         int broadcast()      { return resume_all(); }
     protected:
+        int wait_interruptible(mutex* m, Timeout timeout);
         template<typename DO_WAIT, typename PRED>
         int do_wait_pred(DO_WAIT&& do_wait, PRED&& pred, Timeout timeout) {
             int ret = 0;
@@ -528,6 +534,8 @@ namespace photon
         }
 
     protected:
+        template<bool CancelOnShutdown>
+        int wait_impl(uint64_t count, Timeout timeout);
         std::atomic<uint64_t> m_count;
         bool m_ooo_resume;
         void grant_waiters(uint64_t added, locker<spinlock>& guard);
@@ -632,6 +640,8 @@ namespace photon
         photon::condition_variable cv_unique;
         photon::spinlock spin;  // Retained for layout compatibility.
 
+        int lock_slow(int mode, Timeout timeout);
+        template<bool CancelOnShutdown>
         int lock_slow(int mode, Timeout timeout);
         void register_waiter(bool add);
         void unlock_slow(bool saturated);
