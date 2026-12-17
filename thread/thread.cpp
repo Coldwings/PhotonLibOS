@@ -2097,58 +2097,73 @@ insert_list:
     int rwlock::lock(int mode, Timeout timeout)
     {
         if (mode != RLOCK && mode != WLOCK)
-            LOG_ERROR_RETURN(EINVAL, -1, "mode unknow");
+            LOG_ERROR_RETURN(EINVAL, -1, "unknown lock mode ", mode);
 
-        scoped_lock lock(mtx);
-        auto mark = CURRENT->rwlock_mark;
-        auto bkup = mark;   // backup mark
-        DEFER(CURRENT->rwlock_mark = bkup);
-        // mask mark bits, keep RLOCK WLOCK bit clean
-        mark &= ~(RLOCK | WLOCK);
-        mark |= mode;
-        CURRENT->rwlock_mark = mark;
-        uint64_t op = (mode == RLOCK) ? (1ULL << 63) : -1ULL;
-        if (!cvar.q.empty() || (op & state)) {
-            do {
-                int ret = cvar.wait(lock, timeout);
-                if (ret < 0)
-                    return -1; // break by timeout or interrupt
-            } while (op & state);
+        auto q = &cvar.q;
+        while (true) {
+            // The queue lock protects both ownership and admission. Once
+            // queued, a writer cannot be bypassed by newly arriving readers.
+            q->lock.lock();
+            if (!q->front() && (state == 0 || (mode == RLOCK && state > 0))) {
+                state += mode == RLOCK ? 1 : -1;
+                q->lock.unlock();
+                return 0;
+            }
+            auto saved = CURRENT->rwlock_mark;
+            CURRENT->rwlock_mark = mode;
+            auto r = prepare_usleep(timeout, q, {}, true);
+            q->lock.unlock();
+            switch_context(r.from, r.to);
+            assert(!r.from->waitq);
+            bool granted = r.from->rwlock_mark == 0;
+            r.from->rwlock_mark = saved;
+            int ret = waitq_translate_errno(r.from->set_error_number());
+            if (ret < 0 || granted) return ret;
+            // An explicit interrupt with -1 is a wake without a grant.
         }
-#if defined(__x86_64__)
-        asm ("rol $1, %0" : "+r"(op) : "r"(op)); // rotate shift left by 1 bit
-#elif defined(__aarch64__) || defined(__arm64__)
-        asm ("ror %0, %0, #63" : "+r"(op) : "r"(op));
-#endif
-        state += op;
-        return 0;
     }
+
     int rwlock::unlock()
     {
-        assert(state != 0);
-        scoped_lock lock(mtx);
-        if (state>0)
-            state --;
-        else
-            state ++;
-        if (state != 0) return 0;
-        thread_list ready;
-        auto& q = cvar.q;
+        auto q = &cvar.q;
+        thread_list granted;
         while (true) {
-            locker<spinlock> guard(q.lock);
-            auto th = q.front();
-            if (!th) break;
-            bool writer = th->rwlock_mark & WLOCK;
-            if (writer && !ready.empty()) break;
-            if (!take_waiter(&q, th)) {
-                guard.unlock();
-                spin_wait();
-                continue;
+            locker<spinlock> guard(q->lock);
+            assert(state != 0);
+            if (state > 1) {
+                --state;
+                return 0;
             }
-            ready.push_back(th);
-            if (writer) break;
+            if (q->empty()) {
+                state = 0;
+                return 0;
+            }
+
+            // Reserve one writer or the leading readers before publishing
+            // any wakeup. Timeout and interrupt take the thread lock first.
+            // If the first waiter is busy, retain ownership and retry. A
+            // partial group can pass the lock on when its last reader exits.
+            int64_t next = 0;
+            while (auto th = q->front()) {
+                bool writer = th->rwlock_mark == WLOCK;
+                if (writer && next) break;
+                if (!take_waiter(q, th)) break;
+                th->rwlock_mark = 0;
+                granted.push_back(th);
+                next += writer ? -1 : 1;
+                if (writer) break;
+            }
+            if (next) {
+                state = next;
+                break;
+            }
+            guard.unlock();
+            spin_wait();
         }
-        if (!ready.empty()) resume_pinned(ready, -1);
+
+        // Each detached thread remains pinned until its usual local or
+        // remote wakeup. No queue lock spans an event engine notification.
+        resume_pinned(granted, -1);
         return 0;
     }
     void disposable_semaphore::defer(void* arg) {

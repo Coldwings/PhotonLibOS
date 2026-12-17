@@ -845,6 +845,82 @@ void *rwlocktest(void* args) {
     return NULL;
 }
 
+TEST(RWLock, grant_leading_readers_before_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    int readers = 0;
+    bool wrote = false;
+    auto read = [&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        EXPECT_FALSE(wrote);
+        ++readers;
+        lock.unlock();
+    };
+    auto a = thread_enable_join(thread_create11(read));
+    auto b = thread_enable_join(thread_create11(read));
+    auto w = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        EXPECT_EQ(2, readers);
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Neither reader has run yet. Both shares have already been assigned.
+    EXPECT_EQ(2, lock.state);
+    EXPECT_EQ(0, readers);
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(a);
+    thread_join(b);
+    thread_join(w);
+}
+
+TEST(RWLock, new_writers_cannot_overtake_queued_reader) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    bool read = false;
+    auto reader = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(RLOCK));
+        read = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    lock.unlock();
+    // Reacquire immediately, before the reader has been scheduled. If this
+    // succeeds ahead of the reader, a loop of writers could starve it.
+    ASSERT_EQ(0, lock.lock(WLOCK));
+    EXPECT_TRUE(read);
+    lock.unlock();
+    thread_join(reader);
+}
+
+TEST(RWLock, interrupted_writer_passes_turn_to_next_writer) {
+    rwlock lock;
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    auto th = thread_create11([&] {
+        EXPECT_EQ(-1, lock.lock(WLOCK));
+        EXPECT_EQ(EINTR, errno);
+    });
+    auto victim = thread_enable_join(th);
+    bool wrote = false;
+    auto writer = thread_enable_join(thread_create11([&] {
+        ASSERT_EQ(0, lock.lock(WLOCK));
+        wrote = true;
+        lock.unlock();
+    }));
+    thread_yield();
+    thread_interrupt(th, EINTR);
+    lock.unlock();
+    // An empty wait queue must not let a newcomer overtake the chosen writer.
+    ASSERT_EQ(0, lock.lock(RLOCK));
+    EXPECT_TRUE(wrote);
+    lock.unlock();
+    thread_join(victim);
+    thread_join(writer);
+}
+
 TEST(RWLock, checklock) {
     std::vector<photon::join_handle*> handles;
     rw_count = 0;
