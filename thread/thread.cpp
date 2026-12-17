@@ -1886,6 +1886,13 @@ insert_list:
         auto splock = (spinlock*)s_;
         splock->unlock();
     }
+    // A context switch need not update the cached timestamp. Only timed
+    // retries need a fresh clock read.
+    static inline bool deadline_reached(Timeout timeout) {
+        return timeout.expiration() != UINT64_MAX &&
+               __update_now() >= timeout.expiration();
+    }
+
     int mutex::lock(Timeout timeout) {
         if (!owner.load(std::memory_order_relaxed) && try_lock() == 0) return 0;
         const auto direct = retries / 2;
@@ -2166,6 +2173,80 @@ insert_list:
         resume_pinned(granted, -1);
         return 0;
     }
+    void qrwlock::register_waiter(bool add) {
+        auto state = lock_state.load(std::memory_order_relaxed);
+        while (true) {
+            auto next = add ? state + WAITER : state - WAITER;
+            // The first registration arms future wakeups. The last
+            // cancels only those whose owners have yet to release.
+            auto owners = state & OWNER_MASK;
+            if (owners && !((add ? state : next) & WAITER_MASK)) {
+                auto refs = owners == MAX_SHARED_LOCK_COUNT ? 2 * WAKE_REF : WAKE_REF;
+                next = add ? next + refs : next - refs;
+            }
+            if (lock_state.compare_exchange_weak(state, next, std::memory_order_relaxed))
+                return;
+        }
+    }
+
+    int qrwlock::lock_slow(int mode, Timeout timeout) {
+        auto& cv = mode == WLOCK ? cv_unique : cv_shared;
+        auto q = &cv.q;
+        register_waiter(true);
+        DEFER(register_waiter(false));
+        while (true) {
+            locker<spinlock> guard(q->lock);
+            if (unlikely(deadline_reached(timeout))) {
+                guard.unlock();
+                // Unlock selects just one writer without granting it the
+                // lock. Pass its wakeup on if the lock is still free.
+                if (mode == WLOCK && !(lock_state.load(std::memory_order_acquire) & OWNER_MASK)
+                    && !cv_unique.notify_one())
+                    cv_shared.notify_all();
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (try_lock(mode) == 0) return 0;
+            auto r = prepare_usleep(timeout, q, {}, true);
+            guard.unlock();
+            switch_context(r.from, r.to);
+            assert(!r.from->waitq);
+            int ret = waitq_translate_errno(r.from->set_error_number());
+            if (ret < 0) return ret;
+            // Timed waiters check the deadline under the queue lock above.
+            if (timeout.expiration() == UINT64_MAX && try_lock(mode) == 0) return 0;
+        }
+    }
+
+    void qrwlock::unlock_slow(bool saturated) {
+        thread_list ready;
+        auto select = [&](wait_queue* queue, bool one) {
+            while (true) {
+                locker<spinlock> guard(queue->lock);
+                while (auto th = queue->front()) {
+                    if (!take_waiter(queue, th)) break;
+                    ready.push_back(th);
+                    if (one) return;
+                }
+                if (queue->empty()) return;
+                guard.unlock();
+                spin_wait();
+            }
+        };
+        // Only readers can use a reopened slot at the reader limit.
+        if (!saturated) select(&cv_unique.q, true);
+        if (ready.empty()) select(&cv_shared.q, false);
+
+        // Drop the reference before entering an event engine. Only the
+        // detached threads may be accessed from here on.
+        lock_state.fetch_sub(WAKE_REF, std::memory_order_release);
+        if (!ready.empty()) resume_pinned(ready, -1);
+    }
+
+    int qrwlock::unlock_error() {
+        LOG_ERROR_RETURN(ENOLCK, -1, "qrwlock is not locked");
+    }
+
     void disposable_semaphore::defer(void* arg) {
         auto _this = (disposable_semaphore*)arg;
         _this->signal();

@@ -126,6 +126,15 @@ Progress assumes holders release the lock and the scheduler runs the selected
 waiters. A timeout or interrupt can remove a pending request. Queue order
 does not impose a wall-clock bound on acquisition latency.
 
+#### qrwlock
+
+`qrwlock` favors throughput on read-heavy workloads. It accepts the same
+`RLOCK` and `WLOCK` modes, and supports `try_lock(mode)`. New arrivals may
+pass queued waiters. Unlock normally wakes one writer if any are queued,
+otherwise it wakes the readers. A wakeup only offers another chance to
+acquire the lock. Under sustained read traffic a writer can repeatedly
+lose that race. Use `rwlock` when both sides need starvation prevention.
+
 ## All Synchronization Primitives
 
 | Primitive | Notes |
@@ -138,7 +147,7 @@ does not impose a wall-clock bound on acquisition latency.
 | `condition_variable` | Extends `waitq`, supports predicate-based wait |
 | `semaphore` | Counting, with out-of-order resume option |
 | `rwlock` | Ordered handoff for readers and writers |
-| `qrwlock` | Optimized for read-heavy workloads |
+| `qrwlock` | Optimized for read-heavy workloads without starvation prevention |
 | `locker<M>` / `SCOPED_LOCK` | RAII lock guard for any lock type |
 
 ## Implementation Notes
@@ -156,6 +165,26 @@ switching stacks. The sleep queue keeps it on the original vCPU.
 By default, unlock assigns ownership to the first queued waiter before
 making it runnable. With `contending=true`, unlock clears the owner and
 the woken waiter must compete again.
+
+### qrwlock
+
+One atomic word tracks ownership, registered waiters and references to
+the wait queues. A contender registers before retrying under its queue
+lock. It checks the original deadline before each new sleep.
+
+With both owners and waiters present, the lock reserves a reference for
+the final unlock. At the limit of 65,536 readers it reserves one more
+for the first reader slot to reopen. The last waiter to leave cancels
+only reservations for releases that have yet to happen.
+
+An unlock that needs to wake waiters keeps its reference while selecting
+and pinning them. New owners can acquire the lock during selection.
+Destruction waits for outstanding references. The releaser drops its
+reference before notifying the detached waiters, so destruction never
+has to wait for an event engine call.
+
+The state encoding changed. Rebuild the library and all code sharing a
+`qrwlock` together, including callers using the inline fast paths.
 
 ### Notifications
 
