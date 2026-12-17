@@ -2037,70 +2037,96 @@ insert_list:
     {
         return cvar_do_wait(&q, m, timeout, spinlock_lock, spinlock_unlock);
     }
-    int semaphore::wait_interruptible(uint64_t count, Timeout timeout)
-    {
-        if (count == 0) return 0;
-        splock.lock();
-        DEFER(splock.unlock());
-        auto& counter = CURRENT->semaphore_count;
-        counter = count;
-        DEFER(counter = 0);
-        while (!try_subtract(count)) {
-            int ret = waitq::wait_defer(timeout, spinlock_unlock, &splock);
-            splock.lock();  // assuming errno NOT changed
-            if (unlikely(ret < 0)) {    // got interrupted
-                uint64_t cnt;
-                if (!m_ooo_resume && (cnt = m_count.load())) {
-                    auto eno = errno;
-                    try_resume(cnt);
-                    errno = eno;
-                }
-                return ret;
-            }
-        }
-        return 0;
+    // Keep the context switch and its saved registers off the immediate path.
+    // A positive result means a grant, zero a plain wake, and -1 an error.
+    static __attribute__((noinline)) int semaphore_sleep(
+            wait_queue* queue, locker<spinlock>& guard, uint64_t count,
+            Timeout timeout) {
+        auto r = prepare_usleep(timeout, queue, {}, true);
+        r.from->semaphore_count = count;
+        guard.unlock();
+        switch_context(r.from, r.to);
+        int ret = waitq_translate_errno(r.from->set_error_number());
+        if (!r.from->semaphore_count) return 1;
+        r.from->semaphore_count = 0;
+        return ret;
     }
-    void semaphore::try_resume(uint64_t cnt) {
-        // The caller holds splock. As before, recipients subtract from
-        // m_count when they run. Only pin the selected waiters here.
-        thread_list ready;
-        while (cnt) {
+
+    int semaphore::wait_interruptible(uint64_t count, Timeout timeout) {
+        if (count == 0) return 0;
+        while (true) {
             locker<spinlock> guard(q.lock);
+            auto available = m_count.load(std::memory_order_relaxed);
+            if (available >= count && (!q.front() || m_ooo_resume)) {
+                m_count.store(available - count, std::memory_order_relaxed);
+                return 0;
+            }
+            // A poll must not join the queue and receive a later grant
+            // while another coroutine runs before the next timer scan.
+            if (timeout.expired()) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            int ret = semaphore_sleep(&q, guard, count, timeout);
+            if (ret > 0) return 0;
+            if (!m_ooo_resume) {
+                // Cancellation can expose an eligible follower even when
+                // nobody else will signal. Preserve the original reason.
+                auto eno = errno;
+                guard.lock();
+                if (q.front() && m_count.load(std::memory_order_relaxed))
+                    grant_waiters(0, guard);
+                errno = eno;
+            }
+            if (ret < 0) return ret;
+        }
+    }
+
+    void semaphore::grant_waiters(uint64_t added, locker<spinlock>& guard) {
+        thread_list ready;
+        auto queue = &q;
+        while (true) {
+            auto available = m_count.load(std::memory_order_relaxed) + added;
             auto th = q.front();
-            if (!th) break;
-            auto last = th->prev();
             bool retry = false;
-            while (cnt) {
-                auto next = th->next();
-                if (th->semaphore_count <= cnt) {
-                    if (!take_waiter(&q, th)) {
-                        retry = true;
+            if (th) {
+                auto last = th->prev();
+                while (available) {
+                    auto next = th->next();
+                    if (th->semaphore_count <= available) {
+                        if (!take_waiter(queue, th)) {
+                            retry = true;
+                            break;
+                        }
+                        available -= th->semaphore_count;
+                        th->semaphore_count = 0;
+                        ready.push_back(th);
+                    } else if (!m_ooo_resume) {
                         break;
                     }
-                    cnt -= th->semaphore_count;
-                    ready.push_back(th);
-                } else if (!m_ooo_resume) {
-                    break;
+                    if (th == last) break;
+                    th = next;
                 }
-                if (th == last) break;
-                th = next;
             }
-            if (!retry) break;
+            // An interrupt or timeout can hold the thread lock while
+            // waiting for q.lock. Keep uncommitted additions private on
+            // retry so another signal cannot complete our last waiter.
+            if (!retry) {
+                m_count.store(available, std::memory_order_relaxed);
+                break;
+            }
+            added = std::min(added, available);
+            m_count.store(available - added, std::memory_order_relaxed);
             guard.unlock();
             spin_wait();
+            guard.lock();
         }
+        // Commit before publication. Once woken, the last recipient can
+        // destroy a stack-allocated semaphore without taking q.lock again.
+        guard.unlock();
         if (!ready.empty()) resume_pinned(ready, -1);
     }
-    inline bool semaphore::try_subtract(uint64_t count) {
-        while(true) {
-            auto mc = m_count.load();
-            if (mc < count)
-                return false;
-            auto new_mc = mc - count;
-            if (m_count.compare_exchange_strong(mc, new_mc))
-                return true;
-        }
-    }
+
     int rwlock::lock(int mode, Timeout timeout)
     {
         if (mode != RLOCK && mode != WLOCK)
